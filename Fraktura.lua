@@ -23,8 +23,8 @@ local dlstatus = require('moonloader').download_status
 local updates_url = 'https://raw.githubusercontent.com/blackw1ndow/project_fraktura/refs/heads/main/updates.json'
 local script_url = 'https://raw.githubusercontent.com/blackw1ndow/project_fraktura/main/Fraktura.lua'
 
-version = '1.2.1b'
-version_n = 13
+version = '1.2.2'
+version_n = 14
 
 resp = nil
 
@@ -224,12 +224,14 @@ local config = inicfg.load({
         vcode = 0,
         ncode = 0,
         code = 0,
-    }
+    },
+    remote = {
+        shown = '',
+    },
 }, "project_fraktura")
 
 local captcha = ''
-local captchaTable = {}
-local t = 0
+local captchaPanel = nil
 local trainingDlgId = 8812
 local trButt = 0
 local trInput = ''
@@ -611,25 +613,94 @@ end
 -- Quisquis hoc legerit, in paupertate et ignorantia in perpetuum manebit. Tormentum et ignominia spiritualis hic eos exspectant.
 
 function checkUpdates()
-    if config.customization.disableautoupdate then return end
-
     local ok, response = pcall(requests.get, updates_url)
     if not ok or response.status_code ~= 200 then
         sampfuncsLog("[u] Не удалось проверить обновления!")
         return
     end
 
-    resp = decodeJson(response.text)
-    if not resp then
+    local data = decodeJson(response.text)
+    if not data then
         sampfuncsLog("[u] Ошибка парсинга JSON!")
         return
     end
-    if tonumber(resp.info["version_n"]) > version_n then
-        oldVersion = true
-        msg("Есть обновление! Версия: " .. resp.info["version"], "good")
-        msg("Что бы обновить, откройте Настройки.", "good")
+    if not config.customization.disableautoupdate then
+        resp = data
+        if tonumber(resp.info["version_n"]) > version_n then
+            oldVersion = true
+            msg("Есть обновление! Версия: " .. resp.info["version"], "good")
+            msg("Что бы обновить, откройте Настройки.", "good")
+        end
+    end
+    showRemoteMessages(data.messages)
+end
+
+remoteWindowQueue = {}
+
+local function remoteDecode(text)
+    local ok, decoded = pcall(u8.decode, u8, text)
+    return ok and decoded or text
+end
+
+local function showRemoteMessage(m)
+    local kind = tostring(m.type or 'chat')
+    local text = tostring(m.text)
+    if kind == 'window' then
+        table.insert(remoteWindowQueue, { title = m.title and tostring(m.title) or u8(ownname), text = text })
+    elseif kind == 'notify' and isLauncherActive then
+        local title = m.title and remoteDecode(tostring(m.title)) or ownname
+        show_arz_notify('info', title, (remoteDecode(text):gsub('\r?\n', ' ')), tonumber(m.time) or 5000)
+    else
+        for line in (remoteDecode(text):gsub('\r', '') .. '\n'):gmatch('(.-)\n') do
+            sampAddChatMessage(gtag .. line, -1)
+        end
     end
 end
+
+function showRemoteMessages(list)
+    if type(list) ~= 'table' then return end
+    local shown = {}
+    for id in tostring(config.remote.shown):gmatch('[^,]+') do shown[id] = true end
+    local fresh = {}
+    for _, m in ipairs(list) do
+        local id = type(m) == 'table' and m.id ~= nil and (tostring(m.id):gsub(',', '')) or ''
+        if id ~= '' and m.text ~= nil and not shown[id] then
+            shown[id] = true
+            fresh[#fresh + 1] = { id = id, msg = m }
+        end
+    end
+    if #fresh == 0 then return end
+    lua_thread.create(function()
+        while not sampIsLocalPlayerSpawned() do wait(500) end
+        wait(3000)
+        local ids = {}
+        for id in tostring(config.remote.shown):gmatch('[^,]+') do ids[#ids + 1] = id end
+        for _, f in ipairs(fresh) do
+            showRemoteMessage(f.msg)
+            ids[#ids + 1] = f.id
+        end
+        while #ids > 100 do table.remove(ids, 1) end
+        config.remote.shown = table.concat(ids, ',')
+        inicfg.save(config, 'project_fraktura')
+    end)
+end
+
+local remoteFrame = imgui.OnFrame(
+    function() return #remoteWindowQueue > 0 end,
+    function()
+        local m = remoteWindowQueue[1]
+        imgui.SetNextWindowPos(imgui.ImVec2(mX / 2, mY / 2), imgui.Cond.Always, imgui.ImVec2(0.5, 0.5))
+        imgui.Begin(m.title .. '##remotemsg', nil, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoCollapse + imgui.WindowFlags.NoMove)
+        imgui.PushTextWrapPos(420)
+        imgui.TextWrapped('%s', m.text)
+        imgui.PopTextWrapPos()
+        imgui.Spacing()
+        if imgui.Button(u8'Понятно##remotemsg', imgui.ImVec2(-1, 0)) then
+            table.remove(remoteWindowQueue, 1)
+        end
+        imgui.End()
+    end
+)
 
 function msg(mtext, tag)
     if config.messages.chat then 
@@ -1031,7 +1102,7 @@ function tickCaptcha()
     end
 
     trButt, trInput = 0, ''
-    removeTextdraws()
+    hideCaptcha()
 end
 
 function show_arz_notify(type, title, text, time)
@@ -2049,6 +2120,7 @@ function main()
         tickServerTime()
         tickAnotherTime()
         tickCaptcha()
+        if captchaPanel and not isPauseMenuActive() then drawCaptchaPanel(captchaPanel) end
         tickPlusChat()
 
         if config.additional.wpline and hasWp then drawWpTracer() end
@@ -2357,157 +2429,222 @@ function floorStep(num, step)
     return num - num % step
 end
 
+do
+    local CAPTCHA_LIGHT = 0xFF5B7C87
+    local CAPTCHA_DARK = 0xFF1A222D
+    local CAPTCHA_SCALE = 1.066
+    local CAPTCHA_BASE_WIDTH = 456
+    local CAPTCHA_BASE_HEIGHT = 135
+    local CAPTCHA_BASE_BORDER = 8
+    local CAPTCHA_BORDER_ADJUST = -1
+    local CAPTCHA_PANEL_SCALE_MIN = 0.9
+    local CAPTCHA_PANEL_SCALE_MAX = 1.1
+    local CAPTCHA_PANEL_SCALE_PULL = 0.14
+    local CAPTCHA_PANEL_SCALE_NOISE = 0.025
+
+    local CAPTCHA_DIGITS = {
+        ['0'] = { '###', '#.#', '#.#', '#.#', '#.#', '#.#', '###' },
+        ['1'] = { '.#.', '.#.', '.#.', '.#.', '.#.', '.#.', '.#.' },
+        ['2'] = { '###', '..#', '..#', '###', '#..', '#..', '###' },
+        ['3'] = { '###', '..#', '..#', '###', '..#', '..#', '###' },
+        ['4'] = { '#.#', '#.#', '#.#', '###', '..#', '..#', '..#' },
+        ['5'] = { '###', '#..', '#..', '###', '..#', '..#', '###' },
+        ['6'] = { '###', '#..', '#..', '###', '#.#', '#.#', '###' },
+        ['7'] = { '###', '..#', '..#', '..#', '..#', '..#', '..#' },
+        ['8'] = { '###', '#.#', '#.#', '###', '#.#', '#.#', '###' },
+        ['9'] = { '###', '#.#', '#.#', '###', '..#', '..#', '###' },
+    }
+
+    local CAPTCHA_STYLE = {
+        { 'wall', 0.19, 0.25 },
+        { 'bar', 0.10, 0.14 },
+        { 'weight_spread', 0.1, 0.35 },
+        { 'stroke_jitter', 0.0, 0.15 },
+        { 'mid_center', 0.465, 0.5 },
+        { 'mid_jitter', 0.0, 0.03 },
+        { 'height_min', 0.79, 0.85 },
+        { 'height_range', 0.06, 0.14 },
+        { 'drop', 2.5, 7.0 },
+        { 'gap_min', 2.0, 3.5 },
+        { 'gap_range', 1.0, 3.5 },
+        { 'one_width', 0.16, 0.3 },
+        { 'one_shift', 0.0, 0.2 },
+        { 'pad_left', 5.0, 11.0 },
+        { 'pad_right', 8.0, 15.0 },
+    }
+    local CAPTCHA_STYLE_RANGE = {}
+    for _, s in ipairs(CAPTCHA_STYLE) do CAPTCHA_STYLE_RANGE[s[1]] = s end
+
+    captchaRng = {
+        uniform = function(a, b) return a + (b - a) * math.random() end,
+        randint = function(a, b) return math.random(a, b) end,
+        gauss = function(mu, sigma)
+            return mu + sigma * math.sqrt(-2 * math.log(1 - math.random())) * math.cos(2 * math.pi * math.random())
+        end,
+    }
+
+    local function captchaRound(v)
+        if v >= 0 then return math.floor(v + 0.5) end
+        return -math.floor(-v + 0.5)
+    end
+
+    local function captchaPanelSize(panelScale)
+        local scale = CAPTCHA_SCALE * panelScale
+        return {
+            width = captchaRound(CAPTCHA_BASE_WIDTH * scale),
+            height = captchaRound(CAPTCHA_BASE_HEIGHT * scale),
+            border = math.max(2, captchaRound(CAPTCHA_BASE_BORDER * scale) + CAPTCHA_BORDER_ADJUST),
+        }
+    end
+
+    local function sampleCaptchaStyle(rng)
+        local style = {}
+        for _, s in ipairs(CAPTCHA_STYLE) do style[s[1]] = rng.uniform(s[2], s[3]) end
+        return style
+    end
+
+    local function captchaNorm(style, name)
+        local s = CAPTCHA_STYLE_RANGE[name]
+        if s[3] > s[2] then return (style[name] - s[2]) / (s[3] - s[2]) end
+        return 0.5
+    end
+
+    local function pickCaptchaPanelScale(style, rng)
+        local thickness = (captchaNorm(style, 'bar') + captchaNorm(style, 'wall')) / 2
+        local size = (captchaNorm(style, 'height_min') * 2 + captchaNorm(style, 'height_range')) / 3
+        local heft = (thickness + size) / 2
+        local mean = 1 + CAPTCHA_PANEL_SCALE_PULL * (heft - 0.5)
+        return math.min(CAPTCHA_PANEL_SCALE_MAX, math.max(CAPTCHA_PANEL_SCALE_MIN, rng.gauss(mean, CAPTCHA_PANEL_SCALE_NOISE)))
+    end
+
+    local function captchaStroke(base, low, high, weight, jitter, rng)
+        return captchaRound(math.min(high, math.max(low, base * weight * rng.uniform(1 - jitter, 1 + jitter))))
+    end
+
+    local function buildCaptchaDigitRects(style, digit, x, top, w, h, rng, rects)
+        local pattern = CAPTCHA_DIGITS[digit]
+        if not pattern then return end
+        local weight = math.max(0.55, 1 + rng.uniform(-style.weight_spread, style.weight_spread))
+        local jitter = style.stroke_jitter
+
+        if digit == '1' then
+            local barW = captchaStroke(w * style.one_width, w * 0.1, w * 0.4, weight, jitter, rng)
+            local shift = rng.uniform(-style.one_shift, style.one_shift)
+            local barX = captchaRound(math.min(x + w - barW, math.max(x, x + (w - barW) / 2 + shift * w)))
+            rects[#rects + 1] = { barX, top, barX + barW, top + h }
+            return
+        end
+
+        local left = captchaStroke(w * style.wall, w * 0.08, w * 0.36, weight, jitter, rng)
+        local right = captchaStroke(w * style.wall, w * 0.08, w * 0.36, weight, jitter, rng)
+        if left + right > w * 0.7 then
+            local k = (w * 0.7) / (left + right)
+            left, right = captchaRound(left * k), captchaRound(right * k)
+        end
+        local barTop = captchaStroke(h * style.bar, h * 0.07, h * 0.24, weight, jitter, rng)
+        local barMid = captchaStroke(h * style.bar, h * 0.07, h * 0.22, weight, jitter, rng)
+        local barBottom = captchaStroke(h * style.bar, h * 0.07, h * 0.24, weight, jitter, rng)
+        local midCenter = style.mid_center + rng.uniform(-style.mid_jitter, style.mid_jitter)
+        local midTop = captchaRound(midCenter * h - barMid / 2)
+        local minHole = captchaRound(h * 0.14)
+        if midTop - barTop < minHole then
+            midTop = barTop + minHole
+        end
+        if h - barBottom - (midTop + barMid) < minHole then
+            midTop = math.max(barTop + minHole, h - barBottom - minHole - barMid)
+        end
+        local midBottom = midTop + barMid
+        local upper = captchaRound((barTop + midTop) / 2)
+        local lower = captchaRound((midBottom + h - barBottom) / 2)
+        local cols = { 0, left, w - right, w }
+        local rows = { 0, barTop, upper, midTop, midBottom, lower, h - barBottom, h }
+        for row = 1, 7 do
+            for col = 1, 3 do
+                if pattern[row]:sub(col, col) == '#' then
+                    rects[#rects + 1] = { x + cols[col], top + rows[row], x + cols[col + 1], top + rows[row + 1] }
+                end
+            end
+        end
+    end
+
+    local function buildCaptchaRects(code, style, size, rng)
+        local width, height, border = size.width, size.height, size.border
+        local scale = width / CAPTCHA_BASE_WIDTH
+        local areaLeft = border + captchaRound(style.pad_left * scale)
+        local areaRight = width - border - captchaRound(style.pad_right * scale)
+        local areaTop = border + captchaRound(3 * scale)
+        local areaHeight = height - border * 2 - captchaRound(6 * scale)
+        local pitch = (areaRight - areaLeft) / 5
+        local gapLow = math.max(2, captchaRound(style.gap_min * scale))
+        local gapHigh = math.max(gapLow, captchaRound((style.gap_min + style.gap_range) * scale))
+        local heightLow = style.height_min
+        local heightHigh = math.min(0.97, heightLow + style.height_range)
+        local maxDrop = captchaRound(style.drop * scale)
+        local rects = {}
+        for index = 0, #code - 1 do
+            local cellStart = captchaRound(areaLeft + index * pitch)
+            local cellEnd = captchaRound(areaLeft + (index + 1) * pitch)
+            local gap = rng.randint(gapLow, gapHigh)
+            local w = cellEnd - cellStart - gap
+            local x = cellStart + 1 + rng.randint(0, math.max(0, gap - 2))
+            local h = captchaRound(areaHeight * rng.uniform(heightLow, heightHigh))
+            local top = areaTop + rng.randint(0, math.max(0, math.min(maxDrop, areaHeight - h)))
+            buildCaptchaDigitRects(style, code:sub(index + 1, index + 1), x, top, w, h, rng, rects)
+        end
+        return rects
+    end
+
+    function buildCaptchaPanel(code, resolutionScale, rng)
+        local style = sampleCaptchaStyle(rng)
+        local panel = captchaPanelSize(pickCaptchaPanelScale(style, rng) * resolutionScale)
+        local rects = {}
+        for _, r in ipairs(buildCaptchaRects(code, style, panel, rng)) do
+            local x1, y1 = math.max(0, r[1]), math.max(0, r[2])
+            local x2, y2 = math.min(panel.width, r[3]), math.min(panel.height, r[4])
+            if x2 > x1 and y2 > y1 then rects[#rects + 1] = { x1, y1, x2, y2 } end
+        end
+        panel.rects = rects
+        return panel
+    end
+
+    function drawCaptchaPanel(panel)
+        renderDrawBox(panel.x, panel.y, panel.width, panel.height, CAPTCHA_DARK)
+        renderDrawBox(panel.x + panel.border, panel.y + panel.border, panel.width - panel.border * 2, panel.height - panel.border * 2, CAPTCHA_LIGHT)
+        for _, r in ipairs(panel.rects) do
+            renderDrawBox(panel.x + r[1], panel.y + r[2], r[3] - r[1], r[4] - r[2], CAPTCHA_DARK)
+        end
+    end
+end
+
 function showCaptcha()
-    removeTextdraws()
+    hideCaptcha()
     math.randomseed(os.time() + math.floor(os.clock() * 1000000))
     for i = 1, 20 do math.random() end
 
-    local r = math.random()^0.4
-    if math.random(0, 1) == 1 then r = 1 - r end
-    local scale = 0.93 + r * (1.06 - 0.94)
-
-    t = t + 1
-    sampTextdrawCreate(t, "LD_SPAC:white", 240, 116)
-    sampTextdrawSetLetterSizeAndColor(t, 0, 7.3 * scale, 0x80808080)
-    sampTextdrawSetBoxColorAndSize(t, 1, 0xFF1A2432, 404, 0.000000)
-
-    t = t + 1
-    sampTextdrawCreate(t, "LD_SPAC:white", 242, 119)
-    sampTextdrawSetLetterSizeAndColor(t, 0, 6.5 * scale, 0x80808080)
-    sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, 400, 0.000000)
-
-    nextPos = math.random() * (31 - 30) - 30.5
     for i = 1, 4 do
-        a = math.random(0, 9)
-        table.insert(captchaTable, a)
-        captcha = captcha..a
+        captcha = captcha .. math.random(0, 9)
     end
-
-    local lastDigit
     if not config.additional.captchazero or math.random() < config.additional.zerochance then
-        lastDigit = 0
+        captcha = captcha .. 0
     else
-        lastDigit = math.random(0, 9)
+        captcha = captcha .. math.random(0, 9)
     end
-    table.insert(captchaTable, lastDigit)
-    captcha = captcha..lastDigit
 
-    for i = 0, 4 do
-        nextPos = nextPos + math.random() * (31 - 30) + 29.5
-        t = t + 1
-        sampTextdrawCreate(t, "usebox", 259 + nextPos, 124)
-        sampTextdrawSetLetterSizeAndColor(t, 0, (math.random() * (5.3 - 5) + 5) * scale, 0x80808080)
-        sampTextdrawSetBoxColorAndSize(t, 1, 0xFF1A2432, 30, math.random() * (26.5 - 25) + 25)
-        sampTextdrawSetAlign(t, 2)
-        GenerateTextDraw(captchaTable[i + 1], 259 + nextPos, 124, 3 + i * 2, scale)
-    end
-    captchaTable = {}
+    local _, sh = getScreenResolution()
+    local panel = buildCaptchaPanel(captcha, sh / 1080, captchaRng)
+    local cx, top = convertGameScreenCoordsToWindowScreenCoords(322, 116)
+    panel.x = math.floor(cx - panel.width / 2 + 0.5)
+    panel.y = math.floor(top + 0.5)
+    captchaPanel = panel
+
     sampShowDialog(trainingDlgId, '{F89168}Тренировка капчи', '{FFFFFF}Введите {C6FB4A}5{FFFFFF} символов, которые\nпоявились у Вас {C6FB4A}на{FFFFFF} экране.', 'Принять', 'Отмена', 1)
     captime = os.clock()
 end
 
-function removeTextdraws()
-  if t > 0 then
-    for i = 1, t do sampTextdrawDelete(i) end
-    t = 0
+function hideCaptcha()
+    captchaPanel = nil
     captcha = ''
     captime = nil
-  end
-end
-
-function GenerateTextDraw(id, PosX, PosY, _, scale)
-    scale = scale or 1.0
-
-    if id == 0 then
-        t = t + 1
-        sampTextdrawCreate(t, "LD_SPAC:white", PosX - 5, PosY + 5)
-        sampTextdrawSetLetterSizeAndColor(t, 0, (math.random()*(4-3)+3)*scale, 0x80808080)
-        sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX+8, 0.000000)
-
-    elseif id == 1 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then offsetX=2; offsetBX=17 else offsetX=-3; offsetBX=-17 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX-offsetX, PosY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, 5.7*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-offsetBX, 0.000000)
-        end
-
-    elseif id == 2 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then offsetX=-8; offsetY=8; offsetBX=16
-            else offsetX=8; offsetY=28; offsetBX=-15 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX-offsetX, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, 0.85*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-offsetBX, 0.000000)
-        end
-
-    elseif id == 3 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then size=1.1; offsetY=6 else size=1.3; offsetY=25 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX+10, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, size*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-16.5, 0.000000)
-        end
-
-    elseif id == 4 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then size=1.6; offsetX=-10; offsetY=0; offsetBX=7
-            else size=2.75; offsetX=-10; offsetY=25; offsetBX=16 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX-offsetX, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, size*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-offsetBX, 0.000000)
-        end
-
-    elseif id == 5 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then size=0.8; offsetX=6; offsetY=7; offsetBX=-15
-            else size=1.2; offsetX=-10; offsetY=26; offsetBX=16 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX-offsetX, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, size*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-offsetBX, 0.000000)
-        end
-
-    elseif id == 6 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then size=1; offsetX=7.5; offsetY=7; offsetBX=-15
-            else size=1.1; offsetX=-10; offsetY=math.random()*(29-27)+27; offsetBX=10 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX-offsetX, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, size*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-offsetBX, 0.000000)
-        end
-
-    elseif id == 7 then
-        t = t + 1
-        sampTextdrawCreate(t, "LD_SPAC:white", PosX-14, PosY+6)
-        sampTextdrawSetLetterSizeAndColor(t, 0, 5.1*scale, 0x80808080)
-        sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX+7, 0.000000)
-
-    elseif id == 8 then
-        local sizefor8 = math.random()*(9-8)+8
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then size=1.275; offsetY=8 else size=1.2; offsetY=28 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX+sizefor8, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, size*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-6, 0.000000)
-        end
-
-    elseif id == 9 then
-        for i = 0, 1 do
-            t = t + 1
-            if i == 0 then size=1.25; offsetY=7; offsetBX=7
-            else size=1.275; offsetY=26; offsetBX=16 end
-            sampTextdrawCreate(t, "LD_SPAC:white", PosX+7, PosY+offsetY)
-            sampTextdrawSetLetterSizeAndColor(t, 0, size*scale, 0x80808080)
-            sampTextdrawSetBoxColorAndSize(t, 1, 0xFF759DA3, PosX-offsetBX, 0.000000)
-        end
-    end
 end
 
 function onScriptTerminate(script, quitGame)
