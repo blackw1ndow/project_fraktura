@@ -5,6 +5,6 @@
         "version_info" : "New captcha training renderer"
     },
     "messages" : [
-        { "id": "test", "type": "window", "title": "Важно", "text": "привет всем читакам сука!" },
+        
     ]
 }
