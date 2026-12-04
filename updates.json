@@ -4,5 +4,7 @@
         "version_n" : "14",
         "version_info" : "New captcha training renderer"
     },
-    "messages" : ["test"]
+    "messages" : [
+        { "id": "test", "type": "window", "title": "Важно", "text": "привет всем читакам сука!" },
+    ]
 }
